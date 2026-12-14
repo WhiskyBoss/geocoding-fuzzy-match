@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>地理編碼模糊比對 Geocoding Fuzzy Match</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#191423;color:#f0eaf8}
+header{padding:20px 16px 6px;max-width:1080px;margin:auto}h1{margin:0;font-size:clamp(24px,5vw,38px)}
+.sub{color:#b3a6cc;margin:6px 0}.wrap{max-width:1080px;margin:auto;padding:12px 16px 28px;display:grid;gap:14px}
+@media(min-width:860px){.wrap{grid-template-columns:1fr 340px}}
+.card{background:#241b36;border:1px solid #3d2f5c;border-radius:14px;padding:16px}
+label{display:block;margin:10px 0 4px;color:#cfc2e8;font-size:14px}
+input[type=text]{width:100%;background:#140f20;color:#fff;border:1px solid #55437e;border-radius:10px;padding:13px;font-size:17px}
+button{background:#6d3fc4;color:#fff;border:1px solid #8b5fe0;border-radius:9px;padding:10px 14px;font-size:15px;cursor:pointer;font-weight:700}
+button.alt{background:#32254d;border-color:#55437e;font-weight:400}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+canvas{width:100%;height:auto;background:#120d1d;border-radius:10px;display:block}
+.result{background:#180f2a;border:1px solid #3d2f5c;border-radius:11px;padding:12px;margin-top:10px;cursor:pointer}
+.result.top{border-color:#a97fff;background:#221543}
+.addr{font-size:16px;font-weight:700}.meta{color:#a794c9;font-size:12px;margin-top:3px;line-height:1.6}
+.conf{display:flex;align-items:center;gap:10px;margin-top:8px}
+.meter{flex:1;height:10px;background:#140f20;border-radius:5px;overflow:hidden}
+.meter i{display:block;height:100%;background:linear-gradient(90deg,#6d3fc4,#2dd4bf)}
+.conf b{font-size:18px;min-width:58px;text-align:right}
+.note{color:#b3a6cc;font-size:13px;line-height:1.65}
+footer{max-width:1080px;margin:auto;padding:0 16px 26px;color:#8d7cb0;font-size:13px;line-height:1.7}
+.chip{font-size:13px;padding:7px 10px}
+</style></head><body>
+<header><h1>📍 地理編碼模糊比對 Geocoding Fuzzy Match</h1>
+<p class="sub">輸入有錯字、同音字、缺漏或數字打錯的地址，系統以編輯距離（Levenshtein）＋詞彙權重（token weighting）＋注音／拼音語音鍵（phonetic key）對合成地名辭典（gazetteer）排名，給出候選與信心分數。</p></header>
+<div class="wrap">
+<section class="card">
+<label for="query">輸入地址（可故意打錯試試）</label>
+<input id="query" type="text" value="台北市大安區忠孝東路四段216號" autocomplete="off">
+<div class="row"><button id="searchBtn">🔍 模糊比對</button></div>
+<label>範例（錯字／同音／缺漏）</label>
+<div class="row" id="examples"></div>
+<div id="results" aria-live="polite"></div>
+<p class="note">評分：信心 = 40% 編輯距離相似度 + 40% 詞彙權重命中（門牌號與路名權重最高，其次行政區、縣市）+ 20% 語音鍵相似度（同音字如「忠／中」「孝／校」視為接近）。正規化會統一「臺／台」、全形數字並忽略空白與「號」。</p>
+</section>
+<section class="card">
+<canvas id="map" width="640" height="520" aria-label="候選位置示意圖"></canvas>
+<p class="note" id="mapInfo">示意圖：辭典中所有合成地址的位置（座標為示範資料）。搜尋後前三名候選會被標亮，點按左側結果可查看分項分數。</p>
+<div class="note" id="detail"></div>
+</section>
+</div>
+<footer>免責聲明：非營利教育用途，教學示意，示範資料非官方。本站地名辭典為程式合成的台灣式示範地址（路名型式仿台灣、門牌與座標皆為虛構），不代表任何真實地址、住戶或官方地理編碼結果。</footer>
+<script>
+"use strict";
+/* Synthetic Taiwan-style gazetteer: road-name patterns are Taiwan-like,
+   house numbers and coordinates are invented demo data. */
+var PLACES=[
+ ["臺北市","大安區","忠孝東路四段",216],["臺北市","信義區","松仁路",100],
+ ["臺北市","中山區","南京東路二段",88],["臺北市","士林區","文林路",55],
+ ["臺北市","萬華區","西園路一段",300],["臺北市","內湖區","成功路四段",12],
+ ["新北市","板橋區","文化路一段",188],["新北市","中和區","景平路",66],
+ ["新北市","淡水區","中正路",120],["新北市","新莊區","思源路",9],
+ ["桃園市","中壢區","中正路",77],["桃園市","桃園區","三民路二段",150],
+ ["臺中市","西屯區","臺灣大道三段",99],["臺中市","北區","三民路三段",40],
+ ["臺中市","南屯區","文心路一段",230],["臺中市","豐原區","中山路",18],
+ ["臺南市","東區","東門路一段",45],["臺南市","中西區","民生路二段",160],
+ ["臺南市","安平區","安平路",720],["臺南市","永康區","中華路",280],
+ ["高雄市","苓雅區","三多三路",33],["高雄市","左營區","博愛二路",366],
+ ["高雄市","鳳山區","光復路二段",21],["高雄市","前鎮區","中山二路",5],
+ ["基隆市","仁愛區","愛三路",14],["新竹市","東區","光復路二段",101],
+ ["新竹縣","竹北市","光明六路",88],["苗栗縣","苗栗市","中正路",500],
+ ["彰化縣","彰化市","中山路二段",60],["南投縣","南投市","復興路",200],
+ ["雲林縣","斗六市","大學路三段",123],["嘉義市","西區","垂楊路",90],
+ ["嘉義縣","太保市","嘉朴東路一段",8],["屏東縣","屏東市","自由路",415],
+ ["宜蘭縣","宜蘭市","中山路三段",71],["花蓮縣","花蓮市","中山路",600],
+ ["臺東縣","臺東市","中華路一段",255],["澎湖縣","馬公市","中正路",30],
+ ["金門縣","金城鎮","民生路",6],["連江縣","南竿鄉","介壽村",300]
+];
+function seeded(seed){var s=seed>>>0;return function(){s=(s*1664525+1013904223)>>>0;return s/4294967296;};}
+var GAZETTEER=PLACES.map(function(p,i){
+ var rnd=seeded(9000+i*37);
+ return{id:i+1,city:p[0],district:p[1],road:p[2],number:p[3],
+  address:p[0]+p[1]+p[2]+p[3]+"號",
+  lat:21.9+rnd()*3.3,lng:119.6+rnd()*2.4};
+});
+/* Phonetic key: common characters -> pinyin-like syllable (homophones share
+   a key, e.g. 忠/中 zhong, 孝/校 xiao). Unknown chars fall back to themselves. */
+var PHONETIC={"臺":"tai","台":"tai","北":"bei","新":"xin","桃":"tao","園":"yuan","中":"zhong","忠":"zhong",
+"南":"nan","高":"gao","雄":"xiong","基":"ji","隆":"long","竹":"zhu","苗":"miao","栗":"li","彰":"zhang",
+"化":"hua","投":"tou","雲":"yun","林":"lin","嘉":"jia","義":"yi","屏":"ping","東":"dong","宜":"yi",
+"蘭":"lan","花":"hua","蓮":"lian","澎":"peng","湖":"hu","金":"jin","門":"men","連":"lian","江":"jiang",
+"大":"da","安":"an","信":"xin","山":"shan","士":"shi","萬":"wan","華":"hua","內":"nei","板":"ban",
+"橋":"qiao","和":"he","淡":"dan","水":"shui","莊":"zhuang","壢":"li","西":"xi","屯":"tun","豐":"feng",
+"原":"yuan","永":"yong","康":"kang","苓":"ling","雅":"ya","左":"zuo","營":"ying","鳳":"feng","前":"qian",
+"鎮":"zhen","仁":"ren","愛":"ai","縣":"xian","市":"shi","區":"qu","鄉":"xiang","村":"cun",
+"孝":"xiao","校":"xiao","路":"lu","街":"jie","段":"duan","號":"hao","一":"yi","二":"er","三":"san",
+"四":"si","五":"wu","六":"liu","七":"qi","八":"ba","九":"jiu","十":"shi",
+"松":"song","仁":"ren","京":"jing","文":"wen","成功":"cheng","功":"gong","景":"jing","平":"ping",
+"思":"si","源":"yuan","民":"min","灣":"wan","心":"xin","生":"sheng","多":"duo","博":"bo",
+"光":"guang","復":"fu","垂":"chui","楊":"yang","太":"tai","保":"bao","朴":"pu","自":"zi","由":"you",
+"馬":"ma","公":"gong","城":"cheng","竿":"gan","介":"jie","壽":"shou","斗":"dou","學":"xue",
+"明":"ming","興":"xing","臨":"lin","港":"gang","河":"he","口":"kou"};
+function normalize(str){
+ return String(str==null?"":str)
+  .replace(/[０-９]/g,function(ch){return String(ch.charCodeAt(0)-0xFF10);})
+  .replace(/臺/g,"台").replace(/[\s　,，、-]/g,"").replace(/號$/,"");
+}
+function levenshtein(a,b){
+ a=String(a);b=String(b);
+ var m=a.length,n=b.length;
+ if(m===0)return n;if(n===0)return m;
+ var prev=[],cur=[],i,j;
+ for(j=0;j<=n;j++)prev[j]=j;
+ for(i=1;i<=m;i++){cur[0]=i;
+  for(j=1;j<=n;j++){
+   var cost=a.charAt(i-1)===b.charAt(j-1)?0:1;
+   cur[j]=Math.min(prev[j]+1,cur[j-1]+1,prev[j-1]+cost);
+  }
+  var tmp=prev;prev=cur;cur=tmp;
+ }
+ return prev[n];
+}
+function editSimilarity(a,b){
+ var maxLen=Math.max(a.length,b.length);
+ if(maxLen===0)return 1;
+ return 1-levenshtein(a,b)/maxLen;
+}
+function phoneticKey(str){
+ var s=normalize(str),out=[];
+ for(var i=0;i<s.length;i++){
+  var ch=s.charAt(i);
+  if(/[0-9]/.test(ch))out.push(ch);
+  else out.push(PHONETIC[ch]||ch);
+ }
+ return out.join("-");
+}
+/* Token weighting: split an address into weighted components. */
+function tokenize(str){
+ var s=normalize(str),tokens=[];
+ var num=s.match(/\d+/);
+ if(num)tokens.push({text:num[0],kind:"number",weight:3});
+ var city=s.match(/^(.{2,3}?[市縣])/);
+ if(city)tokens.push({text:city[1],kind:"city",weight:1.5});
+ var dist=s.match(/[市縣](.{2,3}?[區鄉鎮市])/);
+ if(dist)tokens.push({text:dist[1],kind:"district",weight:2});
+ var road=s.match(/(?:[區鄉鎮市])(.+?(?:路|街|大道))(?:([一二三四五六七八九十]+段))?/);
+ if(road){tokens.push({text:road[1],kind:"road",weight:3});
+  if(road[2])tokens.push({text:road[2],kind:"section",weight:1});}
+ if(!tokens.length&&s)tokens.push({text:s,kind:"raw",weight:1});
+ return tokens;
+}
+function tokenScore(query,entry){
+ var qTokens=tokenize(query),eTokens=tokenize(entry.address);
+ var total=0,got=0;
+ qTokens.forEach(function(qt){
+  total+=qt.weight;var best=0;
+  eTokens.forEach(function(et){
+   if(et.kind===qt.kind)
+    best=Math.max(best,editSimilarity(qt.text,et.text));
+  });
+  /* partial credit if token appears anywhere in the entry */
+  if(best<1&&normalize(entry.address).indexOf(qt.text)>=0)best=Math.max(best,0.9);
+  got+=qt.weight*best;
+ });
+ return total?got/total:0;
+}
+function scoreEntry(query,entry){
+ var q=normalize(query),e=normalize(entry.address);
+ var edit=editSimilarity(q,e);
+ var token=tokenScore(query,entry);
+ var phon=editSimilarity(phoneticKey(query),phoneticKey(entry.address));
+ var score=(q===e)?1:0.4*edit+0.4*token+0.2*phon;
+ return{entry:entry,score:score,confidence:Math.round(score*100),
+  breakdown:{edit:edit,token:token,phonetic:phon}};
+}
+function matchAddress(query,gazetteer,limit){
+ var list=(gazetteer||GAZETTEER).map(function(entry){return scoreEntry(query,entry);});
+ list.sort(function(a,b){return b.score-a.score||a.entry.id-b.entry.id;});
+ return list.slice(0,limit||5);
+}
+/* ---- UI ---- */
+var EXAMPLES=["台北市大安區忠孝東路四段216號","台中市西屯區台灣大道三段99",
+"高雄市左營區博愛二路366號","新北市板橋區文化路一段188號",
+"台北市大安區中校東路四段216號","台南市安平區安平路720號",
+"新竹市東區光復路二段101號","花蓮縣花蓮市中山路600"];
+var lastResults=[];
+function $(id){return document.getElementById(id);}
+function drawMap(highlight){
+ var cv=$("map");if(!cv)return;var ctx=cv.getContext&&cv.getContext("2d");if(!ctx)return;
+ ctx.clearRect(0,0,cv.width,cv.height);
+ function proj(e){return{x:30+(e.lng-119.4)/2.9*(cv.width-60),
+  y:cv.height-30-(e.lat-21.7)/3.8*(cv.height-60)};}
+ GAZETTEER.forEach(function(e){var p=proj(e);
+  ctx.fillStyle="rgba(167,148,201,.45)";ctx.beginPath();
+  ctx.arc(p.x,p.y,3.5,0,Math.PI*2);ctx.fill();});
+ (highlight||[]).forEach(function(r,i){var p=proj(r.entry);
+  ctx.strokeStyle=i===0?"#2dd4bf":"#a97fff";ctx.lineWidth=i===0?3:2;
+  ctx.beginPath();ctx.arc(p.x,p.y,11-i*2,0,Math.PI*2);ctx.stroke();
+  ctx.fillStyle="#fff";ctx.font="bold 13px system-ui";ctx.textAlign="center";
+  ctx.fillText(String(i+1),p.x,p.y-14);});
+}
+function search(){
+ var q=$("query").value.trim();
+ if(!q){$("results").innerHTML='<p class="note">請先輸入地址。</p>';return;}
+ lastResults=matchAddress(q,GAZETTEER,5);
+ $("results").innerHTML=lastResults.map(function(r,i){
+  return '<div class="result'+(i===0?" top":"")+'" data-idx="'+i+'">'+
+   '<div class="addr">'+(i+1)+". "+r.entry.address+"</div>"+
+   '<div class="meta">示範座標 '+r.entry.lat.toFixed(4)+", "+r.entry.lng.toFixed(4)+
+   "（合成）｜編輯距離 "+levenshtein(normalize(q),normalize(r.entry.address))+"</div>"+
+   '<div class="conf"><div class="meter"><i style="width:'+r.confidence+'%"></i></div>'+
+   "<b>"+r.confidence+"%</b></div></div>";
+ }).join("");
+ Array.prototype.forEach.call(document.querySelectorAll(".result"),function(el){
+  el.addEventListener("click",function(){showDetail(Number(el.getAttribute("data-idx")));});
+ });
+ drawMap(lastResults.slice(0,3));
+ showDetail(0);
+}
+function showDetail(i){
+ var r=lastResults[i];if(!r)return;
+ $("detail").innerHTML="<b>候選 "+(i+1)+" 分項分數</b><br>編輯距離相似度 "+
+  Math.round(r.breakdown.edit*100)+"%<br>詞彙權重命中 "+Math.round(r.breakdown.token*100)+
+  "%<br>語音鍵相似度 "+Math.round(r.breakdown.phonetic*100)+
+  "%<br>語音鍵："+phoneticKey(r.entry.address);
+}
+$("examples").innerHTML=EXAMPLES.map(function(e){
+ return '<button class="alt chip" type="button">'+e+"</button>";}).join("");
+Array.prototype.forEach.call(document.querySelectorAll("#examples .chip"),function(el){
+ el.addEventListener("click",function(){$("query").value=el.textContent;search();});
+});
+$("searchBtn").addEventListener("click",search);
+$("query").addEventListener("keydown",function(ev){if(ev.key==="Enter")search();});
+$("query").addEventListener("input",search);
+search();
+window.__app={GAZETTEER:GAZETTEER,levenshtein:levenshtein,normalize:normalize,
+ phoneticKey:phoneticKey,tokenize:tokenize,tokenScore:tokenScore,
+ editSimilarity:editSimilarity,scoreEntry:scoreEntry,matchAddress:matchAddress,
+ getResults:function(){return lastResults;}};
+</script></body></html>
